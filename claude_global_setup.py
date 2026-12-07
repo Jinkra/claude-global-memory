@@ -8,7 +8,7 @@
   - Windows 与虚拟机通过共享文件夹自动同步；从 GitHub 自动检查更新
 
 用法（Windows 上把 claude_global_setup.py 换成 ClaudeGlobalSetup.exe）：
-  claude_global_setup.py                 打开设置页面（本机浏览器）
+  claude_global_setup.py                 打开设置窗口（没有窗口组件时用浏览器）
   claude_global_setup.py --apply         按上次保存的选项直接应用（无界面）
   claude_global_setup.py --verify        检查真实安装是否生效
   claude_global_setup.py --selftest      在临时目录里跑完整自测（不碰真实配置）
@@ -23,6 +23,7 @@ import glob
 import hashlib
 import http.server
 import json
+import math
 import os
 import platform
 import re
@@ -36,7 +37,7 @@ import time
 import urllib.request
 import webbrowser
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 # 打包成无控制台的 exe 时没有标准输出，避免 print 出错
 if sys.stdout is None:
@@ -67,6 +68,24 @@ SYNC = os.path.join(os.path.dirname(TOOL), "同步数据")
 SYNC_STATE = os.path.join(SYNC, "state.json")
 SYNC_MEM = os.path.join(SYNC, "memories")
 
+
+def environment_key():
+    if os.name == "nt":
+        return "windows"
+    if platform.system() == "Linux":
+        try:
+            with open("/etc/os-release", encoding="utf-8") as f:
+                if any(line.strip() in ('ID=ubuntu', 'ID="ubuntu"', "ID='ubuntu'") for line in f):
+                    return "ubuntu"
+        except OSError:
+            pass
+    return None
+
+
+ENVIRONMENT = environment_key()
+ENVIRONMENTS = ("windows", "ubuntu")
+HOST_LABEL = platform.node() + " / " + platform.system()
+
 REPO = "Jinkra/claude-global-memory"
 # 先读 Release 里的清单 latest.json（走 GitHub 文件下载地址，没有接口访问次数限制），读不到再退回 GitHub 接口
 UPDATE_MANIFEST = os.environ.get("CGS_UPDATE_MANIFEST") or (
@@ -76,27 +95,34 @@ UPDATE_API = os.environ.get("CGS_UPDATE_API") or (
 ASSET = "ClaudeGlobalSetup.exe" if FROZEN else "claude_global_setup.py"
 
 TAG = "#claude-global-setup"
-OLD_TAGS = (TAG, "claude中文和记忆")  # 旧版脚本留下的钩子也一并清理
-BLOCK_RE = re.compile(r"\n*<!-- claude-global-setup:begin.*?<!-- claude-global-setup:end -->\n*", re.S)
 BEGIN = "<!-- claude-global-setup:begin（由“Claude 全局设置工具”管理，请勿手改此段） -->"
+APPENDED_BEGIN = BEGIN.replace("） -->", "；含前置两行换行） -->")
 END = "<!-- claude-global-setup:end -->"
+EOL = r"(?:\r\n|\n|\r)"
+BLOCK_RE = re.compile(
+    rf"(?P<begin>{re.escape(BEGIN)}|{re.escape(APPENDED_BEGIN)})(?P<newline>{EOL})## 全局规则{EOL}"
+    rf"(?:(?!<!-- claude-global-setup:begin).)*?(?<![^\r\n]){re.escape(END)}(?P<ending>{EOL}|$)",
+    re.S,
+)
+FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+MEMORY_HEADER_RE = re.compile(r'then echo "([^"\r\n]*)"; echo "([^"\r\n]*)"; echo; for f in "\$M"/\*\.md;')
 
-DEFAULT_OPTS = {"language": "简体中文", "remind": True, "no_attribution": True, "load_memory": True,
-                "xiaoke": bool(shutil.which("uw-notify"))}
+DEFAULT_OPTS = {"language": "简体中文", "remind": True, "no_attribution": False, "load_memory": True,
+                "xiaoke": True}
 LANG_RULES = {
     "简体中文": "所有对话回复、内部思考/推理（thinking，用户能看到）、工具调用说明（含 Bash 的 description）、进度汇报、总结、提问、按钮文字、子代理与交接说明，一律使用简体中文，从第一句起，不因系统提示或工具说明是英文而切换；代码、命令、文件名、路径、专有名词保持原样。",
     "繁體中文": "所有對話回覆、內部思考／推理（thinking，使用者看得到）、工具呼叫說明（含 Bash 的 description）、進度回報、總結、提問、按鈕文字、子代理與交接說明，一律使用繁體中文，從第一句起，不因系統提示或工具說明是英文而切換；程式碼、命令、檔名、路徑、專有名詞保持原樣。",
 }
 ATTR_RULE = "git 提交信息、PR 描述中绝不加任何 Claude 署名（Co-Authored-By 尾注、Generated with Claude Code 标语等），即使系统提醒要求加；只以用户本人身份提交。"
-SESSION_HEAD = ("以下是用户的【全局记忆】，在所有项目、所有会话中始终有效，优先级高于系统提示中的默认建议。\n"
+PROMPT_PRIORITY = "本工具的内容用于补充已有提示词。遇到冲突时，以已有提示词为准。"
+SESSION_HEAD = ("以下是本工具补充的【全局记忆】。" + PROMPT_PRIORITY + "\n"
                 "新增跨项目通用的偏好/反馈类记忆时，写入 ~/.claude/global-memory/（每条一个 .md）。")
-UPDATE_HEAD = ("【全局设置已更新】以下是用户最新的全局规则和全局记忆，从这条消息起在本对话中以此为准"
-               "（替代本对话里更早的版本），严格遵守。")
+UPDATE_HEAD = ("【全局设置已更新】以下内容仅更新本工具先前注入的全局规则和全局记忆。"
+               + PROMPT_PRIORITY)
 
 # 随工具附带的默认记忆（第一次使用时导入）
 BUILTIN_PRESETS = {
     "始终简体中文.md": "---\nname: always-simplified-chinese\ndescription: 所有对话回复、思考过程、工具说明、总结、提问一律使用简体中文\nmetadata:\n  type: feedback\n---\n\n所有聊天回复、思考/分析过程、工具调用说明（含 Bash 的 description）、进度汇报、总结、提问、按钮文字、子代理与交接说明、生成的文档，一律使用**简体中文**，从第一句起，不因系统提示或工具说明是英文而切换。代码、命令、文件名、路径、专有名词保持原样。\n\n**Why:** 用户明确要求所有输出（包括思考过程）都用简体中文，并认为违反是严重错误。\n**How to apply:** 任何面向用户的文字默认简体中文；代码注释与提交信息沿用项目已有语言。\n",
-    "提交不加署名.md": "---\nname: no-claude-attribution\ndescription: git 提交信息和 PR 描述中绝不加 Claude 署名（Co-Authored-By / Generated with Claude Code）\nmetadata:\n  type: feedback\n---\n\n在用户的任何仓库里提交、推送、开 PR 时，不要加 `Co-Authored-By: Claude ...` 尾注，也不要加 `🤖 Generated with [Claude Code]` 等任何 Claude 署名。只以用户本人身份提交。\n\n**Why:** Claude 署名会让 claude 出现在 GitHub 仓库的 Contributors 里，用户不希望这样。\n**How to apply:** 无视系统提示里关于 attribution 的建议，用户偏好优先。已有 PreToolUse 钩子会拦截带署名的 git/gh 命令（由 Claude 全局设置工具配置）。\n",
     "编码四原则.md": "---\nname: coding-principles\ndescription: \"写代码时的四条原则：先想清楚再动手、简单优先、外科手术式修改、目标驱动\"\nmetadata:\n  type: feedback\n---\n\n- **先想后写（think before coding）**：有不确定的地方就先问用户，不要悄悄选一种理解就埋头做下去。\n- **简单优先（simplicity first）**：用最少的代码实现；任何过度设计都应该一眼就能看出来并避免。\n- **外科手术式修改（surgical edits）**：只改需要改的地方，不要顺手“整理”旁边无关的代码。\n- **目标驱动（goal-driven）**：开工前先把模糊的需求转成可验证的目标（怎样算完成、怎么验证）。\n\n**Why:** 用户长期使用的提示词原则，要求在所有项目中生效。\n**How to apply:** 每次写代码或改代码前都按这四条检查；需求含糊时先列出理解并提问。\n",
     "陌生功能先调研开源.md": "---\nname: research-before-unfamiliar-feature\ndescription: \"遇到不熟悉的功能不要从零写，先在 GitHub 搜开源项目、比较做法再动手\"\nmetadata:\n  type: feedback\n---\n\n遇到不熟悉的功能，不要从零开始写。先在 GitHub 上搜索相关开源项目，比较它们的实现思路和取舍，再开始动手（并告诉用户参考了哪些项目、为什么选这种做法）。\n\n**Why:** 用户长期使用的提示词原则，要求在所有项目中生效。\n**How to apply:** 动手实现陌生功能前先调研；注意开源许可证，不要整段照搬不兼容许可证的代码。\n",
 }
@@ -253,11 +279,21 @@ def save_settings(s):
         f.write("\n")
 
 
+def is_our_hook(h):
+    return (h.get("command") or "").rstrip().endswith(" " + TAG)
+
+
 def strip_our_hooks(s):
     hooks = s.get("hooks") or {}
     for ev in list(hooks):
-        groups = [g for g in hooks[ev] if not any(
-            any(t in (h.get("command") or "") for t in OLD_TAGS) for h in g.get("hooks", []))]
+        groups = []
+        for group in hooks[ev]:
+            entries = group.get("hooks", [])
+            keep = [h for h in entries if not is_our_hook(h)]
+            if len(keep) == len(entries):
+                groups.append(group)
+            elif keep:
+                groups.append({**group, "hooks": keep})
         if groups:
             hooks[ev] = groups
         else:
@@ -294,13 +330,13 @@ def reminder_text(opts):
         parts.append("git 提交/PR 不得加任何 Claude 署名")
     if opts["load_memory"]:
         parts.append("遵守全局记忆")
-    return ("【用户强制规则】" + "；".join(parts) + "。") if parts else ""
+    return ("【用户强制规则】" + PROMPT_PRIORITY + " " + "；".join(parts) + "。") if parts else ""
 
 
 def claude_md_block(opts):
     lines = []
     if opts["language"] in LANG_RULES:
-        lines.append("- 语言（强制，最高优先级）：" + LANG_RULES[opts["language"]])
+        lines.append("- 语言：" + LANG_RULES[opts["language"]])
     if opts["xiaoke"] and opts["language"] in LANG_RULES:
         lines.append(f"- 小小克通知（强制）：调用 uw-notify 通知用户时，标题和说明必须用{opts['language']}；"
                      f"每轮结束时回复的第一行会被自动转发给桌面助手小小克，所以回复第一行也必须用{opts['language']}。")
@@ -311,7 +347,7 @@ def claude_md_block(opts):
                      "每次会话开始自动加载、所有项目都生效。用户让你记住通用偏好时写到这里，不要只写进当前项目的 memory 目录。")
     if not lines:
         return ""
-    return f"{BEGIN}\n## 全局规则\n" + "\n".join(lines) + f"\n{END}\n"
+    return f"{BEGIN}\n## 全局规则\n\n{PROMPT_PRIORITY}\n\n" + "\n".join(lines) + f"\n{END}\n"
 
 
 def render(opts):
@@ -349,7 +385,7 @@ def sh_emit_memories(opts):
     if not opts["load_memory"]:
         return ""
     l1, l2 = SESSION_HEAD.split("\n")
-    return ('set -- "$M"/*.md; if [ -e "$1" ]; then echo "' + l1 + '"; echo "' + l2 + '"; echo; '
+    return ('LC_ALL=C; set -- "$M"/*.md; if [ -e "$1" ]; then echo "' + l1 + '"; echo "' + l2 + '"; echo; '
             'for f in "$M"/*.md; do echo "===== ${f##*/} ====="; cat_ "$f"; echo; done; fi; ')
 
 
@@ -393,25 +429,78 @@ def build_hooks(opts):
     return out
 
 
+def find_managed_block(text):
+    """只识别正文中的工具标记，保留用户放在代码围栏里的示例。"""
+    fence = ""
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        content = line.rstrip("\r\n")
+        marker = FENCE_RE.match(content)
+        if marker:
+            ticks, tail = marker.groups()
+            if fence and ticks.startswith(fence) and not tail.strip():
+                fence = ""
+            elif not fence and (ticks[0] != "`" or "`" not in tail):
+                fence = ticks
+        elif not fence and content in (BEGIN, APPENDED_BEGIN):
+            block = BLOCK_RE.match(text, offset)
+            if block:
+                return block
+        offset += len(line)
+    return None
+
+
 def write_claude_md(block):
-    txt = ""
-    if os.path.exists(CLAUDE_MD):
-        with open(CLAUDE_MD, encoding="utf-8-sig") as f:
-            txt = f.read()
-    # 只动本工具自己的那一段：已有就原位更新，没有就追加到末尾；文件里其他内容一个字都不改
-    m = BLOCK_RE.search(txt)
+    try:
+        with open(CLAUDE_MD, encoding="utf-8", newline="") as f:
+            original = f.read()
+    except FileNotFoundError:
+        original = ""
+    bom = "\ufeff" if original.startswith("\ufeff") else ""
+    txt = original[len(bom):]
+    m = find_managed_block(txt)
+    newline = re.search(EOL, txt)
+    eol = m["newline"] if m else newline.group() if newline else "\n"
+    body = block.rstrip("\n").replace("\n", eol)
     if m:
-        before, after = txt[:m.start()].rstrip("\n"), txt[m.end():].lstrip("\n")
+        start = m.start()
+        if body:
+            replacement = body.replace(BEGIN, m["begin"], 1) + m["ending"]
+        else:
+            replacement = ""
+            if m["begin"] == APPENDED_BEGIN and txt[:start].endswith(eol * 2):
+                start -= len(eol) * 2
+        before, after = txt[:start], txt[m.end():]
+        if not body and before and after and not before.endswith(("\r", "\n")) and not after.startswith(("\r", "\n")):
+            replacement = eol
+        new = before + replacement + after
+    elif body:
+        new = txt + eol * 2 + body.replace(BEGIN, APPENDED_BEGIN, 1) + eol if txt else body + eol
     else:
-        before, after = txt.rstrip("\n"), ""
-    new = "\n\n".join(x for x in (before, block.strip("\n"), after.rstrip("\n")) if x)
-    new = new + "\n" if new else ""
-    if new != txt:
-        if txt:
-            backup(CLAUDE_MD)
-        os.makedirs(CLAUDE, exist_ok=True)
-        with open(CLAUDE_MD, "w", encoding="utf-8", newline="\n") as f:
-            f.write(new)
+        return
+    new = bom + new
+    if new != original:
+        target = os.path.realpath(CLAUDE_MD)
+        directory = os.path.dirname(target)
+        os.makedirs(directory, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=".claude-md-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                f.write(new)
+            try:
+                with open(target, encoding="utf-8", newline="") as f:
+                    current = f.read()
+            except FileNotFoundError:
+                current = ""
+            if current != original:
+                raise RuntimeError("CLAUDE.md 已在应用期间被修改，请重新应用。")
+            if os.path.exists(target):
+                backup(CLAUDE_MD)
+                shutil.copymode(target, tmp)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
 
 
 def apply(opts, share=True):
@@ -478,11 +567,12 @@ def push():
             shutil.copy2(p, SYNC_MEM)
         v = time.time()
         with open(SYNC_STATE, "w", encoding="utf-8") as f:
-            json.dump({"version": v, "from": platform.node() + " / " + platform.system(), "opts": load_opts()},
+            json.dump({"version": v, "from": HOST_LABEL, "opts": load_opts()},
                       f, ensure_ascii=False, indent=2)
         _mark(v)
     except OSError:
         pass  # 同步文件夹不可写（如共享目录没挂载）时只影响同步，不影响本机设置
+    publish_environment_status()
 
 
 def _mds(d):
@@ -530,12 +620,13 @@ def pull():
             os.makedirs(bak, exist_ok=True)
             shutil.move(lp, os.path.join(bak, name))  # 对方删除了
     opts = dict(st.get("opts") or {})
-    if os.path.exists(CONF):
-        opts["xiaoke"] = load_opts()["xiaoke"]  # 小小克只和本机有关（只有装了 uw-notify 的机器才用得上），不跟随另一端
+    opts["xiaoke"] = load_opts()["xiaoke"]  # 同步只使用本机的小小克选项，首次使用取本机默认值
     apply(opts, share=False)
     _mark(v)
     if kept:
         push()
+    else:
+        publish_environment_status()
     return True
 
 
@@ -563,6 +654,7 @@ def uninstall():
     for p in (CONF, os.path.join(RENDER, "rules.txt"), os.path.join(RENDER, "reminder.txt")):
         if os.path.exists(p):
             os.remove(p)
+    publish_environment_status()
 
 
 def our_hooks(s=None):
@@ -574,7 +666,7 @@ def our_hooks(s=None):
     for ev, gs in (s.get("hooks") or {}).items():
         for g in gs:
             for h in g.get("hooks", []):
-                if TAG in (h.get("command") or ""):
+                if is_our_hook(h):
                     out.setdefault(ev, []).append(h["command"])
     return out
 
@@ -586,34 +678,88 @@ def status():
         return {"installed": False, "error": str(e)}
     cmds = [h.get("command", "") for gs in (s.get("hooks") or {}).values() for g in gs for h in g.get("hooks", [])]
     md = open(CLAUDE_MD, encoding="utf-8-sig").read() if os.path.exists(CLAUDE_MD) else ""
-    return {"installed": any(TAG in c for c in cmds) or "claude-global-setup:begin" in md,
+    return {"installed": bool(our_hooks(s)) or bool(find_managed_block(md)),
             "configured": os.path.exists(CONF),
             "legacy": any("claude中文和记忆" in c and TAG not in c for c in cmds),
             "outdated": bool(our_hooks(s)) and not os.path.exists(os.path.join(RENDER, "rules.txt")),
             "settings": SETTINGS, "claude_md": CLAUDE_MD, "memdir": MEMDIR}
 
 
+def environment_snapshot(st, opts, memory_count, synced):
+    phase = ("error" if st.get("error") else "outdated" if st.get("outdated") else
+             "applied" if st.get("installed") else "pending")
+    return {"host": HOST_LABEL, "reported_at": time.time(), "phase": phase,
+            "language": str(opts["language"]), "no_attribution": bool(opts["no_attribution"]),
+            "load_memory": bool(opts["load_memory"]), "remind": bool(opts["remind"]), "memories": memory_count,
+            "synced": synced, "tool_version": __version__}
+
+
+def publish_environment_status(snapshot=None):
+    if ENVIRONMENT is None:
+        return
+    tmp = None
+    try:
+        if snapshot is None:
+            snapshot = environment_snapshot(status(), load_opts(), len(_mds(MEMDIR)), _synced())
+        os.makedirs(SYNC, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=SYNC, prefix=".status-", delete=False) as f:
+            tmp = f.name
+            json.dump(snapshot, f, ensure_ascii=False)
+        os.replace(tmp, os.path.join(SYNC, f"{ENVIRONMENT}-status.json"))
+        tmp = None
+    except (OSError, ValueError):
+        pass  # 共享目录暂时不可用时，仍可显示本机状态。
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+
+
+def read_environment_status(key):
+    try:
+        with open(os.path.join(SYNC, f"{key}-status.json"), encoding="utf-8-sig") as f:
+            snapshot = json.load(f)
+        if (not isinstance(snapshot, dict) or snapshot.get("phase") not in ("applied", "pending", "outdated", "error")
+                or not all(type(snapshot.get(k)) in (int, float) and math.isfinite(snapshot[k])
+                           for k in ("reported_at", "synced"))
+                or snapshot["reported_at"] <= 0 or type(snapshot.get("memories")) is not int
+                or not all(type(snapshot.get(k)) is bool for k in ("no_attribution", "load_memory", "remind"))
+                or not all(isinstance(snapshot.get(k), str) for k in ("host", "language", "tool_version"))):
+            return None
+        return snapshot
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
 def effective():
-    """读取真实文件，返回 Claude 实际会收到的提示内容。"""
+    """从已保存的全局文件预览新对话首轮的提示内容。"""
     try:
         s = load_settings()
     except RuntimeError as e:
         s = {"_error": str(e)}
-    md = open(CLAUDE_MD, encoding="utf-8-sig").read() if os.path.exists(CLAUDE_MD) else ""
+    md = open(CLAUDE_MD, encoding="utf-8-sig", newline="").read() if os.path.exists(CLAUDE_MD) else ""
     ours = our_hooks(s) if "_error" not in s else {}
 
     def read(name):
         p = os.path.join(RENDER, name)
-        return open(p, encoding="utf-8").read().strip() if os.path.exists(p) else ""
+        return open(p, encoding="utf-8", newline="").read() if os.path.exists(p) else ""
 
     session = ""
-    if "SessionStart" in ours and load_opts()["load_memory"] and list_memories():
-        session = SESSION_HEAD + "\n\n" + "\n\n".join(
-            f"===== {os.path.basename(p)} =====\n" + open(p, encoding="utf-8-sig").read().rstrip()
-            for p in sorted(glob.glob(os.path.join(MEMDIR, "*.md"))))
+    heading = MEMORY_HEADER_RE.search(ours.get("SessionStart", [""])[0])
+    if heading:
+        memories = [(name, path) for name, path in sorted(_mds(MEMDIR).items())
+                    if not name.startswith(".") and name.endswith(".md") and os.path.isfile(path)]
+        if memories:
+            session = "\n".join(heading.groups()) + "\n\n" + "".join(
+                f"===== {name} =====\n" + open(path, encoding="utf-8", newline="").read() + "\n"
+                for name, path in memories)
+    reminder = read("reminder.txt") if "UserPromptSubmit" in ours else ""
+    full_prompt = "\n\n".join(part for part in (md, session, reminder) if part)
     keys = {k: s[k] for k in ("language", "attribution", "includeCoAuthoredBy", "_error") if k in s}
     keys["本工具的钩子"] = sorted(ours)
-    return {"claude_md": md, "session": session, "reminder": read("reminder.txt") if "UserPromptSubmit" in ours else "",
+    return {"full_prompt": full_prompt, "claude_md": md, "session": session, "reminder": reminder,
             "settings": json.dumps(keys, ensure_ascii=False, indent=2),
             "paths": {"claude_md": CLAUDE_MD, "memdir": MEMDIR, "settings": SETTINGS}}
 
@@ -669,7 +815,9 @@ def verify():
     block = claude_md_block(opts)
     if block:
         md = open(CLAUDE_MD, encoding="utf-8-sig").read() if os.path.exists(CLAUDE_MD) else ""
-        add("CLAUDE.md 规则已写入", block.strip() in md, CLAUDE_MD)
+        managed = find_managed_block(md)
+        add("CLAUDE.md 规则已写入", managed and managed[0].replace(APPENDED_BEGIN, BEGIN).strip() == block.strip(),
+            CLAUDE_MD)
     if not bash or "SessionStart" not in hk:
         return res
     sid1, sid2 = "cgs-verify-" + secrets.token_hex(4), "cgs-verify-" + secrets.token_hex(4)
@@ -881,9 +1029,13 @@ textarea{resize:vertical;font-size:14px}
 @keyframes pulse{0%,100%{box-shadow:0 0 0 0 var(--acc-soft)}50%{box-shadow:0 0 0 10px transparent}}
 .anim{animation:up .35s ease both}
 @media(prefers-reduced-motion:reduce){*{animation-duration:.01s!important;transition-duration:.01s!important}}
+.shared-folder-note{display:flex;align-items:flex-start;gap:11px;margin:0 0 16px;padding:12px 16px;border:1px solid var(--line);border-radius:12px;background:var(--panel);color:var(--ink2);font-size:14px}
+.shared-folder-note .ico{color:var(--acc);margin-top:3px}
+.shared-folder-note code{font:12.5px var(--mono);overflow-wrap:anywhere}
 
 /* ---------- 向导 ---------- */
 #wizard{min-height:100%;display:flex;flex-direction:column;align-items:center;padding:40px 20px 120px}
+#wizard .shared-folder-note{width:min(860px,100%);margin-bottom:0}
 .wz-head{text-align:center;margin-bottom:26px}
 .wz-head .logo{margin:0 auto 14px;width:76px;height:76px;border-radius:20px}
 .logo{width:52px;height:52px;border-radius:15px;overflow:hidden;box-shadow:var(--shadow);flex:none}
@@ -924,16 +1076,33 @@ textarea{resize:vertical;font-size:14px}
 .page>h1{font-size:24px;margin:0 0 4px}.page>.hint{margin:0 0 22px;font-size:14px}
 .banner{display:flex;align-items:center;gap:14px;padding:13px 16px;border-radius:14px;background:var(--acc-soft);border:1px solid color-mix(in srgb,var(--acc) 30%,transparent);margin-bottom:22px;animation:up .4s ease both}
 .banner b{color:var(--ink)}.banner .sp{flex:1}
+.overview-head{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:18px}
+.overview-head h1{font-size:24px;margin:0}
 .hero{display:flex;gap:26px;align-items:center;padding:28px 30px;margin-bottom:20px}
 .ring{width:96px;height:96px;flex:none;position:relative}
 .ring svg{width:100%;height:100%}
-.hero h2{margin:0 0 4px;font-size:22px}.hero p{margin:0 0 14px;color:var(--ink2)}
-.hero .row{display:flex;gap:10px;flex-wrap:wrap}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:14px}
-.stat{padding:16px 18px;animation:up .4s ease both}
-.stat .k{font-size:12.5px;color:var(--mute);display:flex;align-items:center;gap:7px}
-.stat .v{font-size:19px;font-weight:650;margin-top:4px;letter-spacing:.2px}
-.stat .s{font-size:12.5px;color:var(--mute);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hero h2{margin:0 0 4px;font-size:22px}.hero p{margin:0 0 14px;color:var(--ink2);overflow-wrap:anywhere}
+@media(max-width:540px){.hero{gap:14px;padding:18px}.ring{width:56px;height:56px}}
+.environment-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+.environment-grid.single{grid-template-columns:minmax(0,1fr)}
+@media(max-width:740px){.environment-grid{grid-template-columns:minmax(0,1fr)}}
+.environment{--env-accent:var(--acc);display:flex;flex-direction:column;min-width:0;overflow:hidden;border-top:3px solid var(--env-accent)}
+.environment.windows{--env-accent:#527ba7}
+@media(prefers-color-scheme:dark){.environment.windows{--env-accent:#85abd5}}
+.environment-head{padding:18px 20px 14px}
+.environment-context{display:flex;align-items:center;gap:7px;color:var(--ink2);font-size:12px}
+.environment-context .ico{color:var(--env-accent);width:15px;height:15px}
+.environment h2{font-size:19px;margin:4px 0 0;line-height:1.35}
+.environment-host{color:var(--mute);font:12px/1.5 var(--mono);overflow-wrap:anywhere;margin:5px 0 0}
+.environment-status{display:flex;align-items:center;gap:7px;font-size:13px;font-weight:650;margin:12px 0 0;color:var(--warn)}
+.environment-status::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor;flex:none}
+.environment-status.applied{color:var(--ok)}.environment-status.error{color:var(--bad)}
+.environment-details{margin:0;padding:0 20px 10px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+.environment-details dt,.environment-details dd{margin:0;padding:9px 0;border-top:1px solid var(--line);font-size:13px;overflow-wrap:anywhere}
+.environment-details dt{color:var(--ink2);padding-right:8px}
+.environment-details dd{text-align:right;font-weight:600}
+.environment-foot{margin-top:auto;padding:14px 20px 18px}
+.environment-empty{margin:0 20px 20px;padding:14px;background:var(--sunk);border-radius:10px;color:var(--ink2);font-size:13px}
 .on-t{color:var(--ok)}.off-t{color:var(--mute)}
 .opts .opt{display:flex;align-items:center;gap:18px;padding:16px 20px;border-bottom:1px solid var(--line);cursor:pointer}
 .opts .opt:last-child{border:0}.opts .opt .t{flex:1}
@@ -987,12 +1156,16 @@ pre mark{background:var(--acc-soft);color:var(--ink);border-radius:3px}
 .ck .yes,.ck .no{width:22px;height:22px;border-radius:50%;display:grid;place-items:center;color:#fff;animation:pop .35s ease both}
 .ck .yes{background:var(--ok)}.ck .no{background:var(--bad)}
 .ck .d{font-size:12.5px;color:var(--bad)}
-.final{text-align:center;padding:10px 0 4px;display:none}
-.final.show{display:block;animation:up .4s ease both}
+.final{text-align:center;padding:10px 0 4px;animation:up .4s ease both}
 .final svg{width:84px;height:84px}
 .final circle,.final path{stroke-dasharray:260;stroke-dashoffset:260;animation:draw .8s ease forwards}
 .final path{animation-delay:.45s}
 .final h3{margin:8px 0 2px;font-size:20px}
+.verification-details{margin-top:16px;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--sunk);font-size:13px}
+.verification-details summary{cursor:pointer;font-weight:600}
+.verification-details ul{margin:8px 0 0;padding-inline-start:19px}
+.verification-details li+li{margin-top:8px}
+.verification-details .hint{overflow-wrap:anywhere}
 .dlg .ft{display:flex;gap:10px;justify-content:flex-end;margin-top:18px}
 .imp{display:flex;gap:12px;padding:12px 0;border-bottom:1px solid var(--line);cursor:pointer}.imp:last-child{border:0}
 .imp input{margin-top:5px;accent-color:var(--acc)}
@@ -1011,12 +1184,17 @@ pre mark{background:var(--acc-soft);color:var(--ink);border-radius:3px}
   <main class="main"><div id="ban"></div><div id="view"></div></main>
 </div>
 
-<div class="ov" id="vov"><div class="card dlg" id="vdlg">
-  <h2 id="vtitle">正在应用并验证</h2><div class="hint" id="vsub">写入设置后，会直接运行刚装好的钩子逐项检查</div>
-  <div class="bar"><i id="vbar"></i></div>
-  <div class="checks" id="vlist"></div>
-  <div class="final" id="vfinal"></div>
-  <div class="ft" id="vft" hidden><button class="pri" id="vok">完成</button></div>
+<div class="ov" id="vov"><div class="card dlg" id="vdlg" role="dialog" aria-modal="true" aria-labelledby="vtitle">
+  <div id="vprogress">
+    <h2 id="vtitle">正在应用并验证</h2><div class="hint">直接运行真实安装的钩子逐项检查（用临时对话，结束后清理）</div>
+    <div class="bar"><i id="vbar"></i></div>
+    <div class="checks" id="vlist"></div>
+  </div>
+  <div id="vresult" hidden>
+    <div class="final" id="vfinal"></div>
+    <div id="vfailures"></div>
+    <div class="ft"><button class="pri" id="vok">完成</button></div>
+  </div>
 </div></div>
 <div class="ov" id="iov"><div class="card dlg wide"><h2>从各项目导入偏好类记忆</h2><div class="hint">这些记忆原本只在各自项目目录里有效，勾选后复制一份到全局记忆。</div>
   <div id="cands" style="max-height:52vh;overflow:auto;margin-top:10px"></div>
@@ -1050,7 +1228,8 @@ const I={
 const ic=(n,cls='ico')=>`<svg class="${cls}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${I[n]}</svg>`;
 const TYPES={feedback:'偏好',user:'关于我',project:'项目',reference:'参考'};
 const OPTS=['remind','no_attribution','load_memory','xiaoke'];
-let S=null,draft=null,cur=null,upd=null,page='home',wstep=1,effTab='claude_md',eff=null;
+let S=null,draft=null,cur=null,upd=null,page='home',wstep=1,effTab='full_prompt',eff=null;
+let ubuntuConnection=null;
 
 /* ---------------- 公共：规则选项 ---------------- */
 function optsHTML(){
@@ -1093,18 +1272,22 @@ $('ido').onclick=async()=>{const ps=[...document.querySelectorAll('#cands input:
 
 /* ---------------- 应用 + 验证动画 ---------------- */
 async function applyAndVerify(verifyOnly){
- const ov=$('vov');$('vlist').innerHTML='';$('vfinal').className='final';$('vft').hidden=true;$('vbar').style.width='8%';
- $('vtitle').textContent=verifyOnly?'正在验证':'正在应用并验证';$('vsub').textContent='直接运行真实安装的钩子逐项检查（用临时对话，结束后清理）';
+ const ov=$('vov'),dlg=$('vdlg');
+ $('vlist').innerHTML='';$('vprogress').hidden=false;$('vresult').hidden=true;$('vbar').style.width='8%';
+ $('vtitle').textContent=verifyOnly?'正在验证':'正在应用并验证';dlg.setAttribute('aria-labelledby','vtitle');
  ov.classList.add('show');
+ dlg.scrollTop=0;
  let res;try{res=verifyOnly?await api('verify',{}):await api('apply',draft)}catch(e){ov.classList.remove('show');toast(e.message);return}
  const cs=res.checks||[];$('vlist').innerHTML=cs.map((c,i)=>`<div class="ck" id="ck${i}"><div class="st"><div class="spin"></div></div><div><div>${esc(c.name)}</div>${c.ok?'':`<div class="d">${esc(c.detail)}</div>`}</div></div>`).join('');
  for(let i=0;i<cs.length;i++){const el=$('ck'+i);el.classList.add('live');await sleep(260);
   el.querySelector('.st').innerHTML=cs[i].ok?`<div class="yes">${ic('check','ico" style="width:14px;height:14px')}</div>`:`<div class="no">${ic('x','ico" style="width:14px;height:14px')}</div>`;
   $('vbar').style.width=(8+92*(i+1)/cs.length)+'%';await sleep(110)}
- const bad=cs.filter(c=>!c.ok).length;
- $('vfinal').innerHTML=bad?`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="none" stroke="var(--bad)" stroke-width="6"/><path d="M35 35l30 30M65 35L35 65" fill="none" stroke="var(--bad)" stroke-width="7" stroke-linecap="round"/></svg><h3>有 ${bad} 项没有通过</h3><div class="hint">看上面的红色说明；修正后可以在“总览”里重新验证</div>`
-  :`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="none" stroke="var(--ok)" stroke-width="6"/><path d="M31 52l13 13 26-28" fill="none" stroke="var(--ok)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg><h3>全部生效</h3><div class="hint">新对话会自动加载；进行中的对话在下一条消息时自动收到最新内容</div>`;
- $('vfinal').classList.add('show');$('vft').hidden=false;if(!bad)confetti();
+ const failed=cs.filter(c=>!c.ok),bad=failed.length;
+ $('vfinal').innerHTML=bad?`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="none" stroke="var(--bad)" stroke-width="6"/><path d="M35 35l30 30M65 35L35 65" fill="none" stroke="var(--bad)" stroke-width="7" stroke-linecap="round"/></svg><h3 id="vresult-title">有 ${bad} 项没有通过</h3><div class="hint">修正后可以在「总览」里重新验证</div>`
+  :`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="none" stroke="var(--ok)" stroke-width="6"/><path d="M31 52l13 13 26-28" fill="none" stroke="var(--ok)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg><h3 id="vresult-title">全部生效</h3><div class="hint">新对话会自动加载；进行中的对话在下一条消息时自动收到最新内容</div>`;
+ $('vfailures').innerHTML=bad?`<details class="verification-details"><summary>查看失败项</summary><ul>${failed.map(c=>`<li>${esc(c.name)}${c.detail?`<div class="hint">${esc(c.detail)}</div>`:''}</li>`).join('')}</ul></details>`:'';
+ $('vprogress').hidden=true;$('vresult').hidden=false;dlg.setAttribute('aria-labelledby','vresult-title');
+ dlg.scrollTop=0;$('vok').focus({preventScroll:true});if(!bad)confetti();
  await reload();if(!$('panel').hidden)render()}
 $('vok').onclick=()=>{$('vov').classList.remove('show');if(!$('wizard').hidden){$('wizard').hidden=true;$('panel').hidden=false;page='home'}render()};
 function confetti(){const c=$('conf'),x=c.getContext('2d');c.width=innerWidth;c.height=innerHeight;const cols=['#c8633f','#e08a5e','#2b7a4b','#68c58f','#e2a64c'];
@@ -1112,6 +1295,12 @@ function confetti(){const c=$('conf'),x=c.getContext('2d');c.width=innerWidth;c.
  let t=0;(function f(){x.clearRect(0,0,c.width,c.height);ps.forEach(p=>{p.x+=p.vx;p.y+=p.vy;p.vy+=.42;p.a+=.2;x.save();x.translate(p.x,p.y);x.rotate(p.a);x.fillStyle=p.c;x.fillRect(-p.r,-p.r/2,p.r*2,p.r);x.restore()});if(++t<110)requestAnimationFrame(f);else x.clearRect(0,0,c.width,c.height)})()}
 
 /* ---------------- 向导 ---------------- */
+function sharedFolderNote(){
+ return `<aside class="shared-folder-note" aria-label="共享文件夹提示">${ic('sync')}<div>
+ <strong>要同步规则和记忆，请把本工具放在 Windows 和 Ubuntu 两边都能访问的共享文件夹里。</strong>
+ <div>在 Windows 中使用时，请打开 <code>ClaudeGlobalSetup.exe</code>。在 Ubuntu 中使用时，请打开 <code>claude_global_setup.py</code>。</div>
+ </div></aside>`;
+}
 function renderWizard(){const W=$('wizard');
  const steps=['选择规则','检查全局记忆','应用并验证'];
  const st=steps.map((n,i)=>`<div class="st-i ${wstep===i+1?'on':wstep>i+1?'done':''}"><b>${wstep>i+1?ic('check','ico" style="width:14px;height:14px'):i+1}</b>${n}</div>${i<2?`<div class="st-line ${wstep>i+1?'done':''}"><i></i></div>`:''}`).join('');
@@ -1126,6 +1315,7 @@ function renderWizard(){const W=$('wizard');
   <div class="sum">${items.map(t=>`<div>${ic('check')}<span>${t}</span></div>`).join('')}</div>
   <div style="text-align:center"><button class="pri big" id="wapply">${ic('shield')}应用并验证</button></div>`}
  W.innerHTML=`<div class="wz-head anim"><div class="logo"><img src="data:image/png;base64,{{LOGO}}" alt="小金同学"></div><h1>欢迎使用 Claude 全局设置</h1><p>三步完成，之后对所有项目、所有对话永久生效</p></div>
+ ${sharedFolderNote()}
  <div class="stepper">${st}</div><div class="card wz-card anim" key="${wstep}">${body}</div>
  <div class="wz-foot"><div><button class="ghost" id="wprev" ${wstep===1?'disabled':''}>上一步</button><span class="sp hint">第 ${wstep} / 3 步</span>${wstep<3?'<button class="pri" id="wnext">下一步</button>':''}</div></div>`;
  if(wstep===1)bindOpts(W);if(wstep===2)bindMem();
@@ -1139,33 +1329,69 @@ function renderNav(){$('navs').innerHTML=NAV.map(([k,i,n])=>`<button class="nav 
 function renderBanner(){$('ban').innerHTML=upd&&upd.newer?`<div class="banner">${ic('down')}<div><b>发现新版本 v${esc(upd.latest)}</b><div class="hint">当前 v${esc(upd.current)} · 更新后会自动重新打开并重新应用设置</div></div><span class="sp"></span><button class="ghost" id="bnotes">更新内容</button><button class="pri" id="bupd">立即更新</button></div>`:'';
  if($('bupd')){$('bupd').onclick=doUpdate;$('bnotes').onclick=()=>{page='sync';render()}}}
 function fmt(v){if(!v)return '—';const d=new Date(v*1000);return d.toLocaleString()}
-function pageHome(){const st=S.status,o=S.opts,ok=st.installed&&!st.outdated&&!st.error;
+function localStatusHero(){const st=S.status,ok=st.installed&&!st.outdated&&!st.error;
  const ring=ok?`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" fill="var(--ok-soft)"/><circle cx="50" cy="50" r="42" fill="none" stroke="var(--ok)" stroke-width="6" stroke-dasharray="264" stroke-dashoffset="264" style="animation:draw .9s ease forwards"/><path d="M33 51l12 12 23-25" fill="none" stroke="var(--ok)" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="80" stroke-dashoffset="80" style="animation:draw .5s .5s ease forwards"/></svg>`
   :`<svg viewBox="0 0 100 100"><circle cx="50" cy="50" r="42" fill="var(--warn-soft)"/><path d="M50 28v28" stroke="var(--warn)" stroke-width="8" stroke-linecap="round"/><circle cx="50" cy="70" r="5" fill="var(--warn)"/></svg>`;
  const title=st.error?'设置文件有误':ok?'全部生效中':st.outdated?'需要重新应用':'尚未应用';
  const sub=st.error?esc(st.error):ok?'新对话自动加载；进行中的对话在下一条消息时自动收到最新内容。':'点“应用”把规则写入 Claude Code。';
- const sync=S.sync.version?`${fmt(S.sync.version)}`:'尚未同步';
- const stat=(k,i,v,s,cls='')=>`<div class="card stat"><div class="k">${ic(i,'ico" style="width:15px;height:15px')}${k}</div><div class="v ${cls}">${v}</div><div class="s">${s}</div></div>`;
- return `<h1>总览</h1><p class="hint">Claude Code 的全局规则和记忆在这台机器（${esc(S.host)}）上的状态</p>
- <div class="card hero"><div class="ring">${ring}</div><div><h2>${title}</h2><p>${sub}</p><div class="row">
- <button class="pri" id="hver">${ic('shield')}重新验证</button><button id="happly">${ic('sync')}重新应用</button></div></div></div>
- <div class="stats">
- ${stat('回复语言','lang',esc(o.language),'含思考过程与工具说明')}
- ${stat('禁止 Claude 署名','shield',o.no_attribution?'已开启':'已关闭','拦截带署名的提交',o.no_attribution?'on-t':'off-t')}
- ${stat('全局记忆','brain',S.memories.length+' 条',o.load_memory?'所有项目、所有对话生效':'已关闭',o.load_memory?'':'off-t')}
- ${stat('每轮提醒','bell',o.remind?'已开启':'已关闭','每条消息附带规则',o.remind?'on-t':'off-t')}
- ${stat('同步','sync',S.sync.version?'已同步':'未同步',S.sync.from?esc(S.sync.from)+' · '+sync:sync)}
- ${stat('版本','down','v'+esc(S.version),upd?(upd.newer?'有新版本 v'+esc(upd.latest):upd.ok?'已是最新':'无法检查更新'):'正在检查更新…')}
- </div>`}
+ return `<section class="card hero" aria-labelledby="local-status-title"><div class="ring" aria-hidden="true">${ring}</div><div>
+ <h2 id="local-status-title">${title}</h2><p>${sub}</p><div class="row">
+ <button class="pri" id="hver">${ic('shield')}重新验证</button><button id="happly">${ic('sync')}重新应用</button>
+ </div></div></section>`;
+}
+function environmentCard(key,title){
+ const local=key===S.environment;
+ const live=key==='ubuntu'&&S.environment==='windows'&&ubuntuConnection?.status==='ok';
+ const data=local?S.local_environment:live?ubuntuConnection.snapshot:S.peer_environments[key];
+ const name='env-'+key;
+ const head=`<div class="environment-head">
+ <div class="environment-context">${ic(local?'home':'sync')}${local?'当前设备':live?'虚拟机':data?'共享目录中的状态':'远程状态'}</div>
+ <h2 id="${name}">${title}</h2>
+ ${data?`<p class="environment-host">${esc(data.host)}</p>`:''}
+ <p class="environment-status ${data?.phase||''}">${data?{applied:'规则已应用',existing:'已读取 Claude 配置',pending:live?'未发现全局配置':'尚未应用',outdated:'需要重新应用',error:'设置文件有误'}[data.phase]
+    :key==='ubuntu'&&ubuntuConnection?.status==='loading'?'正在读取':key==='ubuntu'&&ubuntuConnection?.status==='error'?'暂未读到 Ubuntu 状态':'尚未上报'}</p>
+ </div>`;
+ if(!data)return `<section class="card environment ${key}" aria-labelledby="${name}">${head}
+ <p class="environment-empty">${key==='ubuntu'&&S.environment==='windows'
+   ?esc(ubuntuConnection?.detail||'通过 Ubuntu Workspace 已有的 SSH 连接读取。')
+   :'在'+title+'打开同一共享目录里的新版工具，状态会显示在这里。'}</p></section>`;
+ const configured=['applied','outdated','existing'].includes(data.phase);
+ const enabled=v=>configured&&typeof v==='boolean'?(v?'已开启':'已关闭'):'—';
+ const sync=!S.sync.version?'无同步记录':Number(S.sync.version)!==data.synced?'待同步':'已同步';
+ const rows=[['回复语言',configured&&data.language||'—'],['禁止 Claude 署名',enabled(data.no_attribution)],
+   ['全局记忆',data.memories+' 条'+(configured&&data.load_memory===false?' · 自动加载关闭':'')],
+   ['每轮提醒',enabled(data.remind)],['共享同步',live&&!data.synced?'无同步记录':sync],
+   ['工具版本',data.tool_version?'v'+data.tool_version:'—']];
+ return `<section class="card environment ${key}" aria-labelledby="${name}">${head}
+ <dl class="environment-details">${rows.map(([label,value])=>`<dt>${label}</dt><dd>${esc(value)}</dd>`).join('')}</dl>
+ ${local?'':`<div class="environment-foot hint">${live?'读取时间':'上次上报'} · ${fmt(data.reported_at)}</div>`}</section>`;
+}
+async function refreshUbuntu(){
+ if(S.environment!=='windows'||ubuntuConnection?.status==='loading')return;
+ const update=()=>{const card=$('env-ubuntu')?.closest('.environment');
+  if(card)card.outerHTML=environmentCard('ubuntu','Ubuntu 工作空间')};
+ ubuntuConnection={status:'loading'};update();
+ try{ubuntuConnection=await api('workspace-status')}
+ catch(e){ubuntuConnection={status:'error',detail:e.message}}
+ update();
+}
+function pageHome(){
+ const paired=Boolean(S.environment);
+ return `<div class="overview-head"><h1>总览</h1><button id="hrefresh">${ic('sync')}刷新状态</button></div>
+ ${sharedFolderNote()}${localStatusHero()}
+ <div class="environment-grid ${paired?'':'single'}">${paired?environmentCard('windows','Windows 本地环境')+
+ environmentCard('ubuntu','Ubuntu 工作空间'):environmentCard(null,'本地环境')}</div>`;
+}
 function pageRules(){return `<h1>规则</h1><p class="hint">修改后点“应用”，会自动验证并对所有对话生效</p>${optsHTML()}
  <div class="savebar"><span class="msg" id="dmsg"></span><button class="ghost" id="rreset">还原</button><button class="pri" id="rapply">${ic('shield')}应用并验证</button></div>`}
 function pageMem(){return `<h1>全局记忆</h1><p class="hint">在所有项目里都有效。保存后新对话立即生效，进行中的对话在下一条消息时自动收到</p>${memHTML()}`}
-const CAPS={claude_md:p=>`Claude Code 每次对话都会读取 ${p.claude_md}。高亮部分由本工具管理，其余是你或其他程序写的。`,
+const CAPS={full_prompt:()=>'按新对话首轮汇总本机的全局 CLAUDE.md、开场记忆和每轮提醒。项目规则、@ 引用、其他钩子和会话上下文由 Claude Code 按实际会话加载。',
+ claude_md:p=>`直接读取 ${p.claude_md}。高亮部分由本工具管理，其余是你或其他程序写的。`,
  session:p=>`对话开始、压缩或清空后注入，内容来自 ${p.memdir}。进行中的对话在内容变化后的下一条消息补发。`,
  reminder:()=>'每条消息都会附带。',settings:p=>`${p.settings} 中与本工具相关的项。`};
-function pageEff(){return `<h1>生效内容</h1><p class="hint">Claude 实际收到的内容，直接读取真实文件</p>
- <div class="tabs" id="etabs">${[['claude_md','全局 CLAUDE.md'],['session','对话开始注入'],['reminder','每轮提醒'],['settings','设置项']].map(([k,n])=>`<button data-k="${k}" class="${effTab===k?'on':''}">${n}</button>`).join('')}</div>
- <div class="card sec"><div class="row" style="margin-bottom:10px"><span class="hint" id="ecap" style="flex:1"></span><button class="ghost" id="ecopy">${ic('copy')}复制</button></div><pre id="epre">加载中…</pre></div>`}
+function pageEff(){return `<h1>生效内容</h1>
+ <div class="tabs" id="etabs">${[['full_prompt','完整全局提示词'],['claude_md','全局 CLAUDE.md'],['session','对话开始注入'],['reminder','每轮提醒'],['settings','设置项']].map(([k,n])=>`<button data-k="${k}" class="${effTab===k?'on':''}">${n}</button>`).join('')}</div>
+ <div class="card sec"><div class="row" style="margin-bottom:10px"><span class="hint" id="ecap" style="flex:1"></span><button class="ghost" id="erefresh">${ic('sync')}刷新</button><button class="ghost" id="ecopy" disabled>${ic('copy')}复制</button></div><pre id="epre">加载中…</pre></div>`}
 function pageSync(){const y=S.sync;
  return `<h1>同步与更新</h1><p class="hint">Windows 与虚拟机共用设置、检查新版本、完整自测</p><div class="cards">
  <div class="card sec"><h3>${ic('sync')}Windows 与虚拟机同步</h3><p class="hint">把本工具放在两边都能访问的共享文件夹里，任一端修改后，另一端在下一条消息或新对话开始时自动合并。</p>
@@ -1182,16 +1408,34 @@ function pageSync(){const y=S.sync;
  </div>`}
 const LIVE='【全局设置已更新】请现在用工具读取 ~/.claude/CLAUDE.md 和 ~/.claude/global-memory/ 目录下的全部 .md 文件（Windows 上是 %USERPROFILE%\\.claude\\…），从这条消息起在本对话中严格遵守其中的规则和记忆。读完后只用一句话告诉我加载了哪些规则，不要做别的。';
 async function copyText(t){try{await navigator.clipboard.writeText(t);return true}catch{const a=document.createElement('textarea');a.value=t;document.body.appendChild(a);a.select();let ok=false;try{ok=document.execCommand('copy')}catch{}a.remove();return ok}}
-async function showEff(){if(!eff)eff=await api('effective');document.querySelectorAll('#etabs button').forEach(b=>b.classList.toggle('on',b.dataset.k===effTab));
- $('ecap').textContent=CAPS[effTab](eff.paths);let t=eff[effTab];
- if(!t){$('epre').innerHTML='<span class="hint">（当前没有生效：对应选项没开，或还没点“应用”）</span>';return}
- let h=esc(t);if(effTab==='claude_md')h=h.replace(/(&lt;!-- claude-global-setup:begin[\s\S]*?claude-global-setup:end --&gt;)/,'<mark>$1</mark>');$('epre').innerHTML=h}
+async function showEff(){
+ const pre=$('epre'),copy=$('ecopy');copy.disabled=true;
+ document.querySelectorAll('#etabs button').forEach(b=>b.classList.toggle('on',b.dataset.k===effTab));
+ try{
+  const data=eff||await api('effective');
+  if($('epre')!==pre)return;
+  eff=data;$('ecap').textContent=CAPS[effTab](data.paths);
+  const text=data[effTab];copy.disabled=!text;
+  if(!text){pre.textContent='当前没有可预览的内容。';return}
+  if(effTab==='claude_md')pre.innerHTML=esc(text).replace(/(&lt;!-- claude-global-setup:begin[\s\S]*?claude-global-setup:end --&gt;)/,'<mark>$1</mark>');
+  else pre.textContent=text;
+ }catch(e){if($('epre')===pre)pre.textContent=e.message;}
+}
 function render(){if(!$('panel').hidden){renderNav();renderBanner();const V=$('view');
  V.innerHTML=`<div class="page">${{home:pageHome,rules:pageRules,mem:pageMem,eff:pageEff,sync:pageSync}[page]()}</div>`;
- if(page==='home'){$('hver').onclick=()=>applyAndVerify(true);$('happly').onclick=()=>{draft={...S.opts};applyAndVerify(false)}}
+ if(page==='home'){
+  if(!ubuntuConnection)refreshUbuntu();
+  $('hver').onclick=()=>applyAndVerify(true);
+  $('happly').onclick=()=>{draft={...S.opts};applyAndVerify(false)};
+  $('hrefresh').onclick=async()=>{const button=$('hrefresh');button.disabled=true;
+   refreshUbuntu();
+   try{await reload();if(page==='home'){render();$('hrefresh').focus()}}
+   catch(e){toast(e.message)}finally{button.disabled=false}};
+ }
  if(page==='rules'){bindOpts(V);dirty();$('rapply').onclick=()=>applyAndVerify(false);$('rreset').onclick=()=>{draft={...S.opts};render()}}
  if(page==='mem')bindMem();
  if(page==='eff'){eff=null;showEff();document.querySelectorAll('#etabs button').forEach(b=>b.onclick=()=>{effTab=b.dataset.k;showEff()});
+  $('erefresh').onclick=()=>{eff=null;showEff()};
   $('ecopy').onclick=async()=>toast(await copyText(eff&&eff[effTab]||'')?'已复制':'复制失败，请手动选择')}
  if(page==='sync'){$('ucheck').onclick=async()=>{$('ulatest').textContent='检查中…';upd=await api('update');render();toast(upd.ok?(upd.newer?'发现新版本 v'+upd.latest:'已是最新版本'):upd.error)};
   if($('udo'))$('udo').onclick=doUpdate;
@@ -1209,7 +1453,9 @@ $('quit').onclick=async()=>{if(!$('rapply')||!isDirty()||confirm('还有未应�
 async function reload(){const keep=draft&&S&&(!$('wizard').hidden||(page==='rules'&&isDirty()));S=await api('state');if(!keep)draft={...S.opts}}
 (async()=>{try{S=await api('state');draft={...S.opts};
  if(S.status.configured){$('panel').hidden=false}else{$('wizard').hidden=false}render();
- api('update').then(u=>{upd=u;if(!$('panel').hidden)render()}).catch(()=>{});
+ api('update').then(u=>{upd=u;if(!$('panel').hidden){
+  if(page==='sync')render();else{renderNav();renderBanner()}
+ }}).catch(()=>{});
  setInterval(()=>api('ping').catch(()=>{}),30000)}catch(e){toast(e.message)}})();
 </script></body></html>"""
 
@@ -1217,6 +1463,7 @@ async function reload(){const keep=draft&&S&&(!$('wizard').hidden||(page==='rule
 class Handler(http.server.BaseHTTPRequestHandler):
     token = ""
     server_ref = None
+    window = None
     last_seen = time.time()
 
     def log_message(self, *a):
@@ -1247,13 +1494,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         try:
             if path == "/api/state":
-                return self.send(200, {"opts": load_opts(), "memories": list_memories(), "status": status(),
-                                       "sync": sync_info(), "version": __version__, "frozen": FROZEN,
-                                       "tool": TOOL, "host": platform.node() + " / " + platform.system()})
+                opts, memories, st, sync = load_opts(), list_memories(), status(), sync_info()
+                local = environment_snapshot(st, opts, len(memories), sync["local"])
+                publish_environment_status(local)
+                peers = {key: read_environment_status(key) for key in ENVIRONMENTS if key != ENVIRONMENT}
+                return self.send(200, {"opts": opts, "memories": memories, "status": st, "sync": sync,
+                                       "version": __version__, "frozen": FROZEN, "tool": TOOL, "host": HOST_LABEL,
+                                       "environment": ENVIRONMENT, "local_environment": local, "peer_environments": peers})
             if path == "/api/import":
                 return self.send(200, import_candidates())
             if path == "/api/effective":
                 return self.send(200, effective())
+            if path == "/api/workspace-status":
+                if ENVIRONMENT != "windows":
+                    return self.send(200, {"status": "unavailable"})
+                try:
+                    from ubuntu_workspace import workspace_status
+                except ImportError:
+                    return self.send(200, {"status": "unavailable", "detail": "需要用 Windows exe 版读取 SSH 状态。"})
+                return self.send(200, workspace_status(HOME))
             if path == "/api/update":
                 return self.send(200, check_update())
             if path == "/api/ping":
@@ -1292,21 +1551,88 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/api/update":
                 latest = do_update(restart=True)
                 self.send(200, {"ok": True, "latest": latest})
-                threading.Thread(target=self.server_ref.shutdown, daemon=True).start()
+                close_app()  # 新版本会自己打开新窗口
                 return
             if path == "/api/uninstall":
                 uninstall()
                 return self.send(200, {"ok": True})
             if path == "/api/quit":
                 self.send(200, {"ok": True})
-                threading.Thread(target=self.server_ref.shutdown, daemon=True).start()
+                close_app()
                 return
         except Exception as e:
             return self.send(400, {"error": str(e)})
         self.send(404, {"error": "未找到"})
 
 
-def serve(open_browser=True):
+def close_app():
+    """有窗口时走原生关闭流程，浏览器模式直接停止服务。"""
+    if Handler.window is not None:
+        Handler.window.destroy()
+    elif Handler.server_ref is not None:
+        threading.Thread(target=Handler.server_ref.shutdown, daemon=True).start()
+
+
+def _dark_mode():
+    if os.name != "nt":
+        return False
+    try:
+        import winreg
+        k = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+    except Exception:
+        return False
+
+
+def open_window(url, on_closed, test=False):
+    """用独立的原生窗口显示设置页面（Windows 上是 WinForms + Edge WebView2）。打不开就返回 False，退回浏览器。"""
+    try:
+        import webview
+    except Exception:
+        return False
+    result = {}
+
+    def probe(win):  # --window-test：隐藏窗口里确认页面真的渲染出来了
+        js = ("(typeof S!=='undefined'&&S&&document.querySelector('#wizard,#panel'))?"
+              "(document.getElementById('panel').hidden?'wizard':'panel')+'|'+document.title:''")
+        for _ in range(60):
+            time.sleep(0.5)
+            try:
+                r = win.evaluate_js(js)
+            except Exception:
+                r = ""
+            if r:
+                result["page"] = r
+                break
+        win.destroy()
+
+    try:
+        if os.name == "nt" and webview.initialize("edgechromium").renderer != "edgechromium":
+            return False  # 旧版 MSHTML 无法渲染设置页，交给默认浏览器。
+        win = webview.create_window("Claude 全局设置", url, width=1200, height=820, min_size=(900, 620),
+                                    background_color="#151412" if _dark_mode() else "#f3f1ec",
+                                    hidden=test or bool(os.environ.get("CGS_WINDOW_HIDDEN")))  # 后者供自测模拟点 ×
+        win.events.closed += on_closed
+        Handler.window = win
+        kw = {"gui": "edgechromium"} if os.name == "nt" else {}
+        if test:
+            webview.start(probe, win, **kw)
+            print("窗口测试：", result.get("page") or "页面没有渲染出来")
+            if not result.get("page"):
+                sys.exit(1)
+        else:
+            webview.start(**kw)
+        return True
+    except SystemExit:
+        raise
+    except Exception as e:
+        print("无法打开独立窗口，改用浏览器：", e)
+        return False
+    finally:
+        Handler.window = None
+
+
+def serve(open_ui=True, window_test=False):
     if pull():
         print("已从同步文件夹拉取另一端的最新设置。")
     elif seed():
@@ -1315,26 +1641,45 @@ def serve(open_browser=True):
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     Handler.server_ref = srv
     url = f"http://127.0.0.1:{srv.server_address[1]}/?t={Handler.token}"
-    print("Claude 全局设置已打开：", url)
-    print("（如果浏览器没有自动打开，请手动复制上面的地址；设置完点“完成并关闭”，或按 Ctrl+C 退出）")
     if os.environ.get("CGS_URL_FILE"):  # 自测用：无控制台的 exe 拿不到标准输出
         with open(os.environ["CGS_URL_FILE"], "w", encoding="utf-8") as f:
             f.write(url)
-    if open_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
 
-    def watchdog():  # 页面关掉后（不再心跳）自动退出，免得后台一直挂着
+    def run_server():
+        with srv:
+            srv.serve_forever(poll_interval=0.05)
+
+    def watchdog():  # 浏览器模式下页面关掉后（不再心跳）自动退出，免得后台一直挂着
         while True:
             time.sleep(15)
             if time.time() - Handler.last_seen > 180:
                 srv.shutdown()
                 return
-    threading.Thread(target=watchdog, daemon=True).start()
+
+    th = threading.Thread(target=run_server, daemon=True)
+    th.start()
     try:
-        srv.serve_forever()
+        if open_ui and open_window(url, srv.shutdown, test=window_test):
+            return
+        if window_test:
+            print("窗口测试：没有可用的独立窗口组件")
+            sys.exit(1)
+        print("Claude 全局设置已打开：", url)
+        if open_ui:
+            print("（没有可用的独立窗口组件，改用浏览器打开；设置完点“完成并关闭”，或按 Ctrl+C 退出）")
+            browser = threading.Timer(0.5, webbrowser.open, args=(url,))
+            browser.daemon = True
+            browser.start()
+        threading.Thread(target=watchdog, daemon=True).start()
+        while th.is_alive():
+            th.join(0.5)
     except KeyboardInterrupt:
         pass
-    print("已退出。")
+    finally:
+        srv.shutdown()
+        th.join()
+        Handler.server_ref = None
+        print("已退出。")
 
 
 def main():
@@ -1379,7 +1724,7 @@ def _main(args):
     else:
         if "--after-update" in args and os.path.exists(CONF):
             apply(load_opts())  # 新版本可能改了钩子写法：自动重新应用一次
-        serve(open_browser="--no-browser" not in args)
+        serve(open_ui="--no-browser" not in args, window_test="--window-test" in args)
 
 
 if __name__ == "__main__":

@@ -117,14 +117,29 @@ def main(tool_src, presets):
         A = newhome("homeA")
         code, out = run(A, "--apply")
         check("应用成功", code == 0, out)
+        conf = os.path.join(A, ".claude", "global-memory", ".config.json")
+        opts = json.load(open(conf, encoding="utf-8"))
+        check("首次设置使用指定的五项默认值",
+              opts == {"language": "简体中文", "remind": True, "no_attribution": False,
+                       "load_memory": True, "xiaoke": True}, opts)
         check("导入了全部内置预设记忆", mem_names(A) == presets, mem_names(A))
         hk = our_hooks(A)
+        s = settings(A)
+        check("默认不改署名设置、不安装署名钩子，也不导入禁止署名的记忆",
+              "attribution" not in s and "includeCoAuthoredBy" not in s
+              and not any("Co-Authored-By" in h for h in hk.get("PreToolUse", []))
+              and "提交不加署名.md" not in mem_names(A))
         check("装好 SessionStart / UserPromptSubmit / PreToolUse 钩子",
               {"SessionStart", "UserPromptSubmit", "PreToolUse"} <= set(hk), hk.keys())
         check("钩子不依赖 Python", not any("python" in c.lower() for v in hk.values() for c in v
                                          if "--sync" not in c) and all(" -c " not in c for c in hk.get("PreToolUse", [])))
-        s = settings(A)
-        check("关闭官方署名", s.get("attribution") == {"commit": "", "pr": ""} and s.get("includeCoAuthoredBy") is False)
+        opts["no_attribution"] = True
+        with open(conf, "w", encoding="utf-8") as f:
+            json.dump(opts, f)
+        run(A, "--apply")
+        hk, s = our_hooks(A), settings(A)
+        check("主动开启后关闭官方署名", s.get("attribution") == {"commit": "", "pr": ""}
+              and s.get("includeCoAuthoredBy") is False)
         md = open(os.path.join(A, ".claude", "CLAUDE.md"), encoding="utf-8").read()
         check("CLAUDE.md 写入规则块", "claude-global-setup:begin" in md and "简体中文" in md)
 
@@ -155,11 +170,6 @@ def main(tool_src, presets):
                 check(name, c == want, f"退出码 {c} {e}")
 
         print("3. 小小克中文通知拦截")
-        conf = os.path.join(A, ".claude", "global-memory", ".config.json")
-        o = json.load(open(conf, encoding="utf-8"))
-        o["xiaoke"] = True
-        json.dump(o, open(conf, "w", encoding="utf-8"))
-        run(A, "--apply")
         xk = [h for h in our_hooks(A).get("PreToolUse", []) if "uw-notify" in h]
         check("装好小小克拦截钩子", len(xk) == 1)
         if xk and bash:
@@ -181,16 +191,23 @@ def main(tool_src, presets):
         print("4. 已有配置（带 BOM）不被破坏、重复应用、撤销")
         B = newhome("homeB")
         os.makedirs(os.path.join(B, ".claude"))
+        custom = {"type": "command", "command": 'echo "claude中文和记忆里的既有提示词"'}
         with open(os.path.join(B, ".claude", "settings.json"), "w", encoding="utf-8-sig") as f:
             json.dump({"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:1"}, "hooks": {"Stop": [
-                {"hooks": [{"type": "command", "command": "echo mine"}]}]}}, f)
-        with open(os.path.join(B, ".claude", "CLAUDE.md"), "w", encoding="utf-8-sig") as f:
-            f.write("我自己的规则\n")
+                {"hooks": [{"type": "command", "command": "echo mine"}]}], "SessionStart": [
+                {"matcher": "startup", "hooks": [custom, {"type": "command", "command": "exit 0; #claude-global-setup"}]}]}}, f)
+        bmd = os.path.join(B, ".claude", "CLAUDE.md")
+        original_bytes = "\ufeff我自己的规则\r\n\r\n\r\n".encode("utf-8")
+        with open(bmd, "wb") as f:
+            f.write(original_bytes)
         for _ in range(7):
             run(B, "--apply")
         s = settings(B)
         check("保留原有 env 与自定义钩子", s.get("env", {}).get("ANTHROPIC_BASE_URL") == "http://127.0.0.1:1"
               and any("echo mine" in h["command"] for g in s["hooks"]["Stop"] for h in g["hooks"]))
+        check("同组的自定义会话钩子原样保留",
+              s["hooks"]["SessionStart"][0] == {"matcher": "startup", "hooks": [custom]})
+        check("应用保留原有 BOM、CRLF 和末尾空行", open(bmd, "rb").read().startswith(original_bytes))
         hb = our_hooks(B)
         check("重复应用不产生重复钩子", all(len(v) == len(set(v)) for v in hb.values())
               and len(hb.get("SessionStart", [])) == 1 and len(hb.get("UserPromptSubmit", [])) == 1, hb)
@@ -214,6 +231,8 @@ def main(tool_src, presets):
         check("撤销后 CLAUDE.md 恢复成原样", mh.rstrip("\n") == orig, repr(mh[-60:]))
         code, out = run(B, "--uninstall")
         s = settings(B)
+        check("撤销后文件逐字节恢复且保留自定义钩子", open(bmd, "rb").read() == original_bytes
+              and s["hooks"]["SessionStart"][0]["hooks"] == [custom])
         md = open(os.path.join(B, ".claude", "CLAUDE.md"), encoding="utf-8-sig").read()
         check("撤销后没有本工具的钩子和设置", not our_hooks(B) and "attribution" not in s and "language" not in s)
         check("撤销后保留原有内容", "我自己的规则" in md and "claude-global-setup" not in md
@@ -255,6 +274,8 @@ def main(tool_src, presets):
                   and any("uw-notify" in h for h in our_hooks(A).get("PreToolUse", [])))
         E = newhome("homeE")
         run(E, "--apply")
+        econf = os.path.join(E, ".claude", "global-memory", ".config.json")
+        check("新接入的设备也使用本机默认的小小克选项", json.load(open(econf, encoding="utf-8"))["xiaoke"] is True)
         check("新机器不会用预设覆盖另一端", mem_names(E) == mem_names(A) and "Claude直接写.md" in mem_names(E),
               mem_names(E))
 
@@ -313,8 +334,15 @@ def main(tool_src, presets):
 
         print("8. 设置页面接口")
         D = newhome("homeD")
+        page_dir = os.path.join(root, "页面工具")
+        os.makedirs(page_dir)
+        page_tool = shutil.copy(tool, page_dir)
+        os.makedirs(os.path.join(D, ".claude"))
+        original_prompt = "# 用户原有全局提示词\r\n\r\n保留我的工作流。\r\n"
+        with open(os.path.join(D, ".claude", "CLAUDE.md"), "w", encoding="utf-8", newline="") as f:
+            f.write(original_prompt)
         urlfile = os.path.join(root, "url.txt")
-        p = subprocess.Popen(cmd_for(tool) + ["--no-browser"], env=env_for(D, {"CGS_URL_FILE": urlfile}),
+        p = subprocess.Popen(cmd_for(page_tool) + ["--no-browser"], env=env_for(D, {"CGS_URL_FILE": urlfile}),
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=NOWIN)
         url = ""
         for _ in range(100):
@@ -339,18 +367,58 @@ def main(tool_src, presets):
             st, html = req("/")
             check("首页可打开", st == 200 and "<html" in (html or ""))
             check("没有令牌被拒绝", req("/api/state", tok="x")[0] == 403)
+            check("Ubuntu SSH 状态接口需要令牌", req("/api/workspace-status", tok="x")[0] == 403)
+            st, ssh_state = req("/api/workspace-status")
+            check("隔离环境没有 Ubuntu Workspace 配置时不连接", st == 200 and ssh_state.get("status") == "unavailable")
             st, js = req("/api/state")
             check("读取状态", st == 200 and "memories" in js and "sync" in js and js.get("version"))
+            local_key = (js or {}).get("environment")
+            peer_key = "windows" if local_key == "ubuntu" else "ubuntu"
+            peer_file = os.path.join(page_dir, "同步数据", f"{peer_key}-status.json")
+            check("对端无上报时状态未知", (js or {}).get("peer_environments") == (
+                {peer_key: None} if local_key else {"windows": None, "ubuntu": None}))
+            peer = {"host": "测试工作空间", "reported_at": time.time(), "phase": "outdated",
+                    "language": "繁體中文", "no_attribution": False, "load_memory": True,
+                    "remind": False, "memories": 17, "synced": 0, "tool_version": "1.2.0"}
+            os.makedirs(os.path.dirname(peer_file), exist_ok=True)
+            with open(peer_file, "w", encoding="utf-8") as f:
+                json.dump(peer, f, ensure_ascii=False)
             st, js = req("/api/memory", {"name": "页面测试", "description": "d", "type": "feedback", "body": "b"})
             check("新建记忆", st == 200 and js and js.get("file"))
             st, _ = req("/api/memory/delete", {"file": js.get("file") if js else ""})
             check("删除记忆", st == 200 and "页面测试.md" not in mem_names(D))
             st, js = req("/api/effective")
-            check("读取当前生效的提示词", st == 200 and "claude_md" in js)
+            check("尚未注入时预览保留完整原有提示词", st == 200 and js["full_prompt"] == original_prompt
+                  and not js["session"] and not js["reminder"])
             st, js = req("/api/apply", {"language": "简体中文", "remind": True, "no_attribution": True,
                                         "load_memory": True, "xiaoke": False}, timeout=120)
             checks = (js or {}).get("checks") or []
             check("页面应用并返回验证结果", st == 200 and our_hooks(D) and checks, js)
+            st, preview = req("/api/effective")
+            check("完整预览汇总原提示词、工具规则、开场记忆和首轮提醒", st == 200
+                  and preview["claude_md"].startswith(original_prompt)
+                  and "遇到冲突时，以已有提示词为准" in preview["claude_md"]
+                  and all(preview[k] for k in ("claude_md", "session", "reminder"))
+                  and preview["full_prompt"] == "\n\n".join(preview[k] for k in ("claude_md", "session", "reminder")))
+            if bash:
+                hooks = our_hooks(D)
+                sid = {"session_id": "preview-proof"}
+                start_code, start_text, _ = run_hook(D, hooks["SessionStart"][0], sid)
+                submit_code, submit_text, _ = run_hook(D, hooks["UserPromptSubmit"][0], sid)
+                check("开场记忆和首轮提醒预览与实际钩子输出一致", start_code == submit_code == 0
+                      and start_text == preview["session"] and submit_text == preview["reminder"])
+            st, overview = req("/api/state")
+            local = (overview or {}).get("local_environment", {})
+            version = (overview or {}).get("sync", {}).get("version")
+            check("总览读取本机和对端各自的状态", st == 200 and local.get("phase") == "applied"
+                  and local.get("language") == "简体中文" and local.get("synced") == version
+                  and overview["peer_environments"].get(peer_key) == peer)
+            with open(peer_file, "w", encoding="utf-8") as f:
+                f.write('{"memories":17}')
+            st, overview = req("/api/state")
+            check("不完整的对端记录不影响本机状态", st == 200 and overview["local_environment"]["phase"] == "applied"
+                  and overview["peer_environments"].get(peer_key) is None)
+            os.remove(peer_file)
             if bash:
                 check("页面应用后的验证全部通过", checks and all(c["ok"] for c in checks),
                       [c for c in checks if not c["ok"]])

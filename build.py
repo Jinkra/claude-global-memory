@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """在 Windows 上打包单个 exe：python build.py
 
-在项目旁边建一个独立的虚拟环境（.venv-build），只在里面安装 PyInstaller，不影响系统里的 Python。
+在项目旁边建一个独立的虚拟环境（.venv-build），在里面安装打包依赖和 Windows 运行依赖。
 输出：dist/ClaudeGlobalSetup.exe（无控制台窗口、内置 Python，用户点开即用）。
 """
 import os
@@ -16,8 +16,9 @@ PY = os.path.join(VENV, "Scripts" if os.name == "nt" else "bin", "python.exe" if
 if not os.path.exists(PY):
     print("创建打包用虚拟环境 …")
     venv.create(VENV, with_pip=True)
-print("安装 / 检查 PyInstaller …")
-subprocess.check_call([PY, "-m", "pip", "install", "--disable-pip-version-check", "-q", "pyinstaller"])
+print("安装 / 检查 PyInstaller、pywebview 和 Paramiko …")
+subprocess.check_call([PY, "-m", "pip", "install", "--disable-pip-version-check", "-q",
+                       "pyinstaller", "pywebview", "paramiko"])
 print("打包 …")
 subprocess.check_call([
     PY, "-m", "PyInstaller", "--noconfirm", "--clean", "--onefile", "--windowed",
