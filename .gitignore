@@ -1,6 +1,12 @@
 # 个人同步数据（含自己的记忆），不上传
 同步数据/
-# 打包产物
+# 打包产物与打包环境
 分发版/
+dist/
+build/
+.venv-build/
 __pycache__/
 *.pyc
+ClaudeGlobalSetup.exe
+ClaudeGlobalSetup.exe.old*
+*.download
